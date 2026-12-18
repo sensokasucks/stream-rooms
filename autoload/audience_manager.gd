@@ -1751,7 +1751,8 @@ func mirror_update(room: String, slot: int, wm: Dictionary) -> void:
 	EventBus.audience_updated.emit(slot)
 
 
-## parts: Strings and emote Dictionaries {url, name, maybe still} (only https pictures are kept), and
+## parts: Strings and emote Dictionaries {url, name, maybe still} (only pictures on the big chat
+## sites are kept, NetLinks.picture_ok; an emote from anywhere else is dropped), and
 ## maybe leading {tint} (how the bubble stands out) and {reply_to, quote} (who the message answers).
 func mirror_speak(room: String, slot: int, parts: Array) -> void:
 	if not _mirror or room != _capacity_room or slot < 0 or slot >= _slots.size() or _slots[slot] == "":
@@ -1764,14 +1765,16 @@ func mirror_speak(room: String, slot: int, parts: Array) -> void:
 			clean.append({"reply_to": String(part["reply_to"]).left(60), "quote": String(part.get("quote", "")).left(120)})
 		elif part is Dictionary and String((part as Dictionary).get("tint", "")) in TINTS and clean.is_empty():
 			clean.append({"tint": String(part["tint"])})
-		elif part is Dictionary and String((part as Dictionary).get("url", "")).begins_with("https://"):
-			var url := String(part["url"]).left(500)
+		elif part is Dictionary and NetLinks.picture_ok(String((part as Dictionary).get("url", ""))):
+			var url := String(part["url"])
 			var item := {"url": url, "name": String(part.get("name", "")).left(60)}
-			var still := String(part.get("still", "")).left(500)
-			if still.begins_with("https://"):
+			var still := String(part.get("still", ""))
+			if NetLinks.picture_ok(still):
 				EmoteCache.set_fallback(url, still)
 				item["still"] = still
 			clean.append(item)
+		elif part is Dictionary and (part as Dictionary).has("url") and String(part.get("name", "")) != "":
+			clean.append(String(part["name"]).left(60))     # (an emote from another site: its name as text)
 	if not clean.is_empty():
 		var words := PackedStringArray()
 		for part: Variant in clean:
@@ -1797,7 +1800,9 @@ func _web_avatar(m: Dictionary) -> String:
 
 
 ## Copies a wire_member dictionary from the network into member m. Everything is length-capped
-## and only https pictures are kept, because it comes from another PC.
+## and only pictures on the big chat sites are kept (NetLinks.picture_ok), because it comes from
+## another PC and this PC downloads the picture (a link to someone's own server would show it
+## this PC's real address).
 func _apply_wire(m: Dictionary, wm: Dictionary) -> void:
 	m["name"] = String(wm.get("name", "?")).left(40)
 	m["username"] = String(wm.get("username", "")).left(40)
@@ -1806,7 +1811,7 @@ func _apply_wire(m: Dictionary, wm: Dictionary) -> void:
 	m["style"] = clampi(int(wm.get("style", 0)), 0, BUBBLE_STYLES - 1)
 	m["color"] = wm["color"] if wm.get("color") is Color else color_for(String(m["name"]), String(m["hex"]), String(m["platform"]))
 	var avatar := String(wm.get("avatar", ""))
-	m["avatar"] = avatar.left(500) if avatar.begins_with("https://") else ""
+	m["avatar"] = avatar if NetLinks.picture_ok(avatar) else ""
 	m["title"] = String(wm.get("title", "")).left(40)
 	# whose chat they came from (0 = the host): AudienceStyle draws them in that streamer's looks
 	# when "Viewers keep their streamer's looks" is on

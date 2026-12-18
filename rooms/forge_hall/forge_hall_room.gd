@@ -730,20 +730,19 @@ func _load_art(a: Dictionary) -> void:
 		@warning_ignore("integer_division")
 		EventBus.status_message.emit("Alcove art %d: couldn't read that picture (png, jpg, webp or gif, up to %d MB)." % [n, PictureFile.MAX_BYTES / (1024 * 1024)], true)
 		return
-	var out: Array = [null]
-	var task := WorkerThreadPool.add_task(func() -> void: out[0] = PictureFile.texture_from_bytes(bytes), false, "alcove art")
-	_finish_art.call_deferred(task, a, path, out)
+	# (the window doesn't wait for it: PictureFile checks once a frame and then calls _finish_art)
+	PictureFile.decode_in_background(bytes, "alcove art", _finish_art.bind(a, path))
 
 
-## Main thread, after the decode: show the picture unless another was asked for meanwhile.
-func _finish_art(task: int, a: Dictionary, path: String, out: Array) -> void:
-	WorkerThreadPool.wait_for_task_completion(task)
+## Main thread, once the decode finished (PictureFile.decode_in_background): show the picture
+## unless another was asked for meanwhile.
+func _finish_art(tex: Texture2D, a: Dictionary, path: String) -> void:
 	if not is_inside_tree() or path != String(a["path"]):
 		return
-	if out[0] == null:
+	if tex == null:
 		EventBus.status_message.emit("Alcove art %d: that picture couldn't be decoded." % int(a["n"]), true)
 		return
-	a["tex"] = out[0]
+	a["tex"] = tex
 	_apply_art(a)
 
 
@@ -1514,20 +1513,19 @@ func _load_live_picture(a: Dictionary) -> void:
 		@warning_ignore("integer_division")
 		EventBus.status_message.emit("Small screen %d: couldn't read that picture (png, jpg, webp or gif, up to %d MB)." % [n, PictureFile.MAX_BYTES / (1024 * 1024)], true)
 		return
-	var out: Array = [null]
-	var task := WorkerThreadPool.add_task(func() -> void: out[0] = PictureFile.texture_from_bytes(bytes), false, "small screen picture")
-	_finish_live_picture.call_deferred(task, a, path, out)
+	# (the window doesn't wait for it: PictureFile checks once a frame and then calls _finish_live_picture)
+	PictureFile.decode_in_background(bytes, "small screen picture", _finish_live_picture.bind(a, path))
 
 
-## Main thread, after the decode: keep the picture unless another was asked for meanwhile.
-func _finish_live_picture(task: int, a: Dictionary, path: String, out: Array) -> void:
-	WorkerThreadPool.wait_for_task_completion(task)
+## Main thread, once the decode finished (PictureFile.decode_in_background): keep the picture
+## unless another was asked for meanwhile.
+func _finish_live_picture(tex: Texture2D, a: Dictionary, path: String) -> void:
 	if not is_inside_tree() or path != String(a["path"]):
 		return
-	if out[0] == null:
+	if tex == null:
 		EventBus.status_message.emit("Small screen %d: that picture couldn't be decoded." % int(a["n"]), true)
 		return
-	a["pic"] = out[0]
+	a["pic"] = tex
 	_refresh_live()
 
 

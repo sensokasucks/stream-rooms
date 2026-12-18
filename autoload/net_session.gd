@@ -21,7 +21,13 @@ extends Node
 ##   - shared-state calls are accepted only from the host (peer 1), requests only from co-hosts,
 ##     and only whitelisted setting keys with the right type,
 ##   - guests don't relay to each other directly (the host forwards what they need),
-##   - web addresses must be http(s); a guest never opens a file path sent over the network.
+##   - web addresses must be http(s); a guest never opens a file path sent over the network,
+##   - chat pictures and emotes from another PC are only downloaded from the big chat sites, and
+##     shared video links (while Hide my address is on) only from the big video sites (NetLinks),
+##     so nobody can learn an address by pointing the others at their own server,
+##   - a guest's reactions are rate-limited and their extras size-capped (_reaction_rate_ok),
+##   - a dropped guest skips the "let them in" popup only with the secret rejoin token the host
+##     gave them (_net_rejoin_token), never by display name alone.
 ##
 ## Map of this file (each part starts with a "# ── Name ──" line): Public API (what the Together
 ## tab calls), Connection (password step, joining, leaving), Shared state (gate, snapshot, settings,
@@ -39,7 +45,8 @@ extends Node
 ## (_net_react_pause), whose avatar is a see-through page (_net_avatar_keyed, roster "keyed").
 ## 6 (Co-stream batch 2): animated silhouettes travel (_net_look_picture / _net_guest_look_picture
 ## carry a frame sheet), plus the big screen remote, claimed podiums and reserved seats.
-const PROTOCOL: int = 6
+## 7 (scan fixes 2026-12-18): the rejoin token (_net_rejoin_token, hello "rejoin").
+const PROTOCOL: int = 7
 ## Guests at most (plus the host = 4 people, see docs/MULTIPLAYER.md).
 const MAX_GUESTS: int = 3
 ## Seconds a connection has to answer the password challenge (one round trip) before it's dropped.
@@ -79,9 +86,25 @@ const AUD_RESYNC_GAP: float = 4.0
 ## last one it gives up and goes back to its own audience (see "Staying in sync").
 const RECONNECT_DELAYS: Array[float] = [2.0, 4.0, 8.0, 15.0, 15.0, 15.0, 15.0, 15.0]
 ## Host: a guest who dropped keeps their part of the shared audience (their streamer area, their
-## viewers' looks) for this long, and is let back in without the popup if they return by the same
-## name in that time. Seconds.
+## viewers' looks) for this long, and is let back in without the popup if they return in that time
+## with the rejoin token the host gave them (_net_rejoin_token). Seconds.
 const AWAY_KEEP_S: float = 600.0
+## Length of the secret rejoin token (letters and digits, _random_token).
+const REJOIN_TOKEN_LEN: int = 24
+## Host: a guest's reactions at most this many a second on average, with bursts up to
+## REACTION_BURST (a token bucket per guest, _reaction_rate_ok)...
+const REACTIONS_PER_S: float = 4.0
+const REACTION_BURST: float = 12.0
+## ... and new reaction pictures (each up to PictureFile.MAX_BYTES) at most this many a second.
+const PICTURES_PER_S: float = 0.5
+const PICTURE_BURST: float = 4.0
+## A reaction's extra values from another PC (_clean_params): keys kept, text length, longest
+## "duration_sec" (seconds; ReactionLayer clamps most effects lower, not the seat motions / props),
+## and longest other "*_sec" value (a pile's clear_after_sec goes up to an hour in ReactionLayer).
+const REACTION_PARAMS_MAX: int = 24
+const REACTION_TEXT_MAX: int = 200
+const REACTION_SECONDS_MAX: float = 60.0
+const REACTION_OTHER_SECONDS_MAX: float = 3600.0
 ## Guest: chat lines kept while reconnecting, sent to the host once back in (older ones are dropped).
 const HELD_CHAT_MAX: int = 100
 
@@ -167,6 +190,11 @@ var _wrong: Dictionary = {}
 ## host, with a note. One typed in after the start needs MIN_PASSWORD characters.
 var _old_password: String = ""
 var _hello_names: Dictionary = {}       # host: peer id -> name from its hello (until it's connected)
+var _hello_tokens: Dictionary = {}      # host: peer id -> rejoin token from its hello ("" = none), same lifetime
+## Guest: the secret the host gave this PC when it was let in (_net_rejoin_token). Sent in the hello
+## while reconnecting, so the host can skip its "let them in" popup; kept across a reconnect's
+## _close (keep_audience) and forgotten when the session really ends.
+var _rejoin_token: String = ""
 ## Host: guests who passed the password check but aren't in yet. Both sides confirm first (the host
 ## sees the guest's name, the guest sees the host's), and nothing syncs until both said yes.
 ## peer id -> {"name": String, "host_ok": bool, "guest_ok": bool, "wait": float}
@@ -238,7 +266,8 @@ var _video: Dictionary = {}
 var _guest_video: Dictionary = {}
 ## Host: each streamer's part of the shared audience, kept by name so it doesn't move when someone
 ## reconnects (a reconnecting guest gets a new peer id). The host is always 0.
-## name key (_streamer_key) -> {"index": 1..MAX_GUESTS, "id": peer id (0 = away), "away": seconds away}
+## name key (_streamer_key) -> {"index": 1..MAX_GUESTS, "id": peer id (0 = away), "away": seconds away,
+## "token": their secret rejoin token (_give_rejoin_token), maybe "looks"}
 var _streamer_slots: Dictionary = {}
 var _aud_check_wait: float = 0.0        # host: seconds until the next audience check
 var _aud_resync_wait: float = 0.0       # guest: seconds until it may ask for the roster again
@@ -485,6 +514,7 @@ func hide_checklist() -> Array:
 	return [[tunnel_ok, "Joining goes through a one-off Cloudflare address: guests never see your real one." if tunnel_ok
 			else "cloudflared.exe is missing: run tools\\get_tools.ps1 (or copy it next to the game) before hosting."],
 		[true, "The big screen and everyone's avatars go through VDO.Ninja's relay servers."],
+		[true, "Chat pictures and shared video links only load from the big chat and video sites."],
 		[true, "Your address never shows on screen: Copy address puts it on the clipboard."],
 		[true, "Troubleshooting logs swap addresses for <tags>."]]
 
@@ -777,6 +807,7 @@ func _on_hello(id: int, d: Dictionary) -> void:
 		return
 	var n := _clean_name(String(d.get("name", "")))
 	_hello_names[id] = n if n != "" else "Guest %d" % (_peers.size())
+	_hello_tokens[id] = String(d.get("rejoin", "")).left(64)
 	_sm().complete_auth(id)
 
 
@@ -825,8 +856,10 @@ func _on_host_auth(d: Dictionary) -> void:
 			var nonce: Variant = d.get("nonce")
 			if not nonce is PackedByteArray:
 				return
+			# "rejoin": the host's secret from last time, only while getting back in (_rejoin_token)
 			_sm().send_auth(1, var_to_bytes({"t": "hello", "name": display_name(), "protocol": PROTOCOL,
-				"version": _version(), "proof": proof(nonce, String(AppState.get_setting("together_password")))}))
+				"version": _version(), "proof": proof(nonce, String(AppState.get_setting("together_password"))),
+				"rejoin": _rejoin_token if not _rejoin.is_empty() else ""}))
 			_sm().complete_auth(1)
 		"refused":
 			_refused = String(d.get("reason", "The host said no."))
@@ -847,10 +880,13 @@ func _on_peer_connected(id: int) -> void:
 		return
 	DebugLog.note("net", "peer #%d connected from %s, waiting for both OKs" % [id, _peer_address(id)])
 	var n := String(_hello_names.get(id, "Guest"))
+	var token := String(_hello_tokens.get(id, ""))
 	_hello_names.erase(id)
+	_hello_tokens.erase(id)
 	# the password was right; now both people confirm before anything is shared. Someone the host
-	# already let in who dropped and comes back by the same name (AWAY_KEEP_S) needs no new popup.
-	var returning := _is_away(n)
+	# already let in who dropped and comes back (AWAY_KEEP_S) with the rejoin token they were given
+	# needs no new popup. The name alone isn't enough: anybody with the password could type it.
+	var returning := _is_away(n) and _rejoin_token_ok(n, token)
 	_pending[id] = {"name": n, "host_ok": auto_confirm or returning, "guest_ok": false, "wait": CONFIRM_TIMEOUT}
 	_net_welcome.rpc_id(id, display_name())
 	if returning:
@@ -874,6 +910,7 @@ func _maybe_admit(id: int) -> void:
 	_peers[id] = {"name": who, "cohost": false, "avatar": _random_token(16), "tab": _random_token(20), "sharing": false,
 		"synced": false}
 	_claim_streamer_slot(id, who)
+	_give_rejoin_token(id)
 	_send_roster()
 	_update_audience_sharing()
 	_send_everything(id)
@@ -966,6 +1003,7 @@ func _close(message: String, is_error: bool = false, keep_audience: bool = false
 	_podiums.clear()
 	_nonces.clear()
 	_hello_names.clear()
+	_hello_tokens.clear()
 	for id: int in _pending:
 		EventBus.net_confirm_closed.emit(id)
 	_pending.clear()
@@ -995,6 +1033,7 @@ func _close(message: String, is_error: bool = false, keep_audience: bool = false
 	_aud_resyncs = 0
 	if not keep_audience:
 		_rejoin.clear()
+		_rejoin_token = ""
 		_aud_shared = false
 		_chat_held.clear()
 		_clear_net_looks()
@@ -1309,6 +1348,11 @@ func _net_request(what: String, value: Variant) -> void:
 			AppState.set_curtain(value[0], String(value[1]))
 	elif what == "video":
 		if value is String and value != "" and is_web_address(value):
+			# while hiding, only links on the big video sites: this PC downloads it (NetLinks)
+			if hides_address() and not NetLinks.video_ok(value):
+				EventBus.status_message.emit("%s's video link isn't on %s, so it wasn't played (Hide my address is on)." % [
+					_peer_name(id), NetLinks.VIDEO_SITES_TEXT], true)
+				return
 			EventBus.file_play_requested.emit(value)
 	elif _setting_ok(what, value):
 		_remote_setting = true          # (a holder showing someone else's tab keeps the remote)
@@ -1367,6 +1411,14 @@ func _host_video_request(input: String) -> bool:
 		return true                  # nobody to watch with: play as usual
 	if not (input.begins_with("http://") or input.begins_with("https://")) or not is_web_address(input):
 		EventBus.status_message.emit("Guests can't see a file from your PC, so only you will see it. Use a web link (YouTube...) to watch together.", false)
+		if not _video.is_empty():
+			_to_guests("_net_video_stop", [int(_video["id"])])     # (they'd keep watching the old one)
+			_video.clear()
+		return true
+	# Hide my address: every guest's PC downloads the link itself, so a link to somebody's own
+	# server would show it the guests' addresses. Only the big video sites go out (NetLinks).
+	if hides_address() and not NetLinks.video_ok(input):
+		EventBus.status_message.emit("Hide my address is on, so guests only load %s links. This video plays only here." % NetLinks.VIDEO_SITES_TEXT, false)
 		if not _video.is_empty():
 			_to_guests("_net_video_stop", [int(_video["id"])])     # (they'd keep watching the old one)
 			_video.clear()
@@ -1502,6 +1554,11 @@ func _net_video_stop(id: int) -> void:
 func _guest_load_video(id: int, url: String) -> void:
 	if url == "" or not (url.begins_with("http://") or url.begins_with("https://")) or not is_web_address(url):
 		return           # never a file path from the network
+	if hides_address() and not NetLinks.video_ok(url):
+		# (the host's PC refuses these too; this is the guest's own guard, see NetLinks)
+		EventBus.status_message.emit("The host's video isn't on %s, so it wasn't loaded here (this co-stream hides addresses)." % NetLinks.VIDEO_SITES_TEXT, true)
+		_net_video_failed.rpc_id(1, id, "not loaded: the link isn't on a known video site")
+		return
 	_guest_video = {"id": id, "url": url, "ready": false, "state": []}
 	EventBus.status_message.emit("Loading the host's video...", false)
 	EventBus.file_prepare_requested.emit(url)
@@ -1687,20 +1744,23 @@ func _guest_chat_from(id: int, msg: Dictionary) -> void:
 	var clean := {}
 	for k in ["name", "username", "platform", "user_id", "color", "text", "title", "reply_to", "reply_quote", "tint"]:
 		clean[k] = String(msg.get(k, "")).left(500)
+	# pictures only from the big chat sites (NetLinks): this PC downloads them, and an address on
+	# the guest's own server would show that server this PC's real address
 	var avatar := String(msg.get("avatar", ""))
-	clean["avatar"] = avatar.left(500) if avatar.begins_with("https://") else ""
+	clean["avatar"] = avatar if NetLinks.picture_ok(avatar) else ""
 	clean["timestamp"] = minf(float(msg.get("timestamp", 0.0)), Time.get_unix_time_from_system())
 	var emotes: Array = []
 	if msg.get("emotes") is Array:
 		for e: Variant in (msg["emotes"] as Array).slice(0, 60):
 			if not e is Dictionary:
 				continue
-			# only what an emote needs, and pictures only from https addresses (this PC downloads them)
+			# only what an emote needs, and pictures only from the big chat sites (NetLinks.picture_ok:
+			# this PC downloads them); an emote left without a picture shows as its name
 			var ce := {"provider": String(e.get("provider", "")).left(20), "id": String(e.get("id", "")).left(80),
 				"start": int(e.get("start", 0)), "end": int(e.get("end", 0))}
 			for u in ["url", "static_url"]:
 				var link := String(e.get(u, ""))
-				ce[u] = link.left(500) if link.begins_with("https://") else ""
+				ce[u] = link if NetLinks.picture_ok(link) else ""
 			emotes.append(ce)
 	clean["emotes"] = emotes
 	clean["streamer"] = _streamer_index(id)
@@ -1708,7 +1768,8 @@ func _guest_chat_from(id: int, msg: Dictionary) -> void:
 		AudienceManager.add_chat(clean)
 
 
-## Host: a guest's chatter picture change for the shared audience (https pictures only).
+## Host: a guest's chatter picture change for the shared audience (pictures only from the big
+## chat sites, NetLinks.picture_ok).
 @rpc("any_peer", "call_remote", "reliable")
 func _net_guest_user(info: Dictionary) -> void:
 	var id := multiplayer.get_remote_sender_id()
@@ -1716,9 +1777,9 @@ func _net_guest_user(info: Dictionary) -> void:
 		return
 	var avatar := String(info.get("avatar", ""))
 	var hidden := bool(info.get("hidden", false))
-	if hidden or avatar.begins_with("https://"):
+	if hidden or NetLinks.picture_ok(avatar):
 		AudienceManager.update_user({"platform": String(info.get("platform", "")), "user_id": String(info.get("user_id", "")),
-			"avatar": "" if hidden else avatar.left(500), "hidden": hidden})
+			"avatar": "" if hidden else avatar, "hidden": hidden})
 
 
 ## Guest: the host started / stopped sharing its audience; this PC mirrors it or seats its own again.
@@ -2389,6 +2450,8 @@ func _net_guest_reaction_picture(key: String, bytes: PackedByteArray) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if _role != "host" or not _peers.has(id) or not _picture_ok(key, bytes):
 		return
+	if not _reaction_rate_ok(id, "picture", PICTURES_PER_S, PICTURE_BURST):
+		return       # (its reaction then shows the emoji / word, see _play_remote)
 	EmoteCache.put_bytes(key, bytes)
 	if not _pic_sent.has(id):
 		_pic_sent[id] = {}
@@ -2401,10 +2464,12 @@ func _net_reaction(d: Dictionary) -> void:
 		_play_remote(_shareable_reaction(d))
 
 
+## Host: a guest's reaction (from their chat), played here and passed on to the other guests.
+## At most REACTIONS_PER_S a second per guest (bursts up to REACTION_BURST); the rest are dropped.
 @rpc("any_peer", "call_remote", "reliable")
 func _net_guest_reaction(d: Dictionary) -> void:
 	var id := multiplayer.get_remote_sender_id()
-	if _role != "host" or not _peers.has(id):
+	if _role != "host" or not _peers.has(id) or not _reaction_rate_ok(id, "reaction", REACTIONS_PER_S, REACTION_BURST):
 		return
 	var out := _shareable_reaction(d)
 	_play_remote(out)
@@ -2416,13 +2481,67 @@ func _net_guest_reaction(d: Dictionary) -> void:
 			_net_reaction.rpc_id(other, out)
 
 
+## Host: may guest `id` send one more of `kind` ("reaction" / "picture") now? A token bucket kept
+## in _peers[id] ("rate_<kind>": [tokens left, Time.get_ticks_msec() of the last check]): it refills
+## at per_s a second up to burst. Busy chat on the guest's side is fine (Stream Core already spaces
+## reactions out); this stops a modified copy flooding every PC with effects.
+func _reaction_rate_ok(id: int, kind: String, per_s: float, burst: float) -> bool:
+	var peer: Dictionary = _peers[id]
+	var now := Time.get_ticks_msec()
+	var key := "rate_" + kind
+	var b: Array = peer.get(key, [burst, now])
+	var tokens := minf(burst, float(b[0]) + float(now - int(b[1])) / 1000.0 * per_s)
+	if tokens < 1.0:
+		peer[key] = [tokens, now]
+		return false
+	peer[key] = [tokens - 1.0, now]
+	return true
+
+
+## A reaction's extra values (params) from another PC as small plain values only: at most
+## REACTION_PARAMS_MAX keys, text cut to REACTION_TEXT_MAX, finite numbers (duration_sec at most
+## REACTION_SECONDS_MAX, so a seat motion or prop can't stay for an hour; other *_sec at most
+## REACTION_OTHER_SECONDS_MAX; anything else within +-1000), short lists of text or
+## numbers (colours). Anything nested deeper is dropped; object_image is handled by the caller.
+static func _clean_params(params: Dictionary) -> Dictionary:
+	var out := {}
+	for k: Variant in params.keys().slice(0, REACTION_PARAMS_MAX):
+		var key := String(k).left(40)
+		var v: Variant = params[k]
+		if v is String:
+			out[key] = String(v).left(REACTION_TEXT_MAX)
+		elif v is bool:
+			out[key] = v
+		elif v is int or v is float:
+			var f := float(v)
+			if not is_finite(f):
+				continue
+			var top := 1000.0
+			if key == "duration_sec":
+				top = REACTION_SECONDS_MAX
+			elif key.ends_with("_sec"):
+				top = REACTION_OTHER_SECONDS_MAX
+			f = clampf(f, -top, top)
+			out[key] = int(f) if v is int else f
+		elif v is Array:
+			var list: Array = []
+			for item: Variant in (v as Array).slice(0, 16):
+				if item is String:
+					list.append(String(item).left(40))
+				elif (item is int or item is float) and is_finite(float(item)):
+					list.append(clampf(float(item), -1000.0, 1000.0))
+			out[key] = list
+	return out
+
+
 ## Only what the effect needs, as plain values. The id is marked so nobody reports the result to
 ## their own Stream Core twice. A picture is only kept as a "net:<md5>" name (its bytes travel
 ## separately, see _on_reaction_play); an address on the sender's Stream Core (only reachable on
 ## their PC) is dropped, and the reaction shows its emoji / word instead.
 static func _shareable_reaction(d: Dictionary) -> Dictionary:
-	var params: Dictionary = (d.get("params") as Dictionary).duplicate(true) if d.get("params") is Dictionary else {}
-	var pic: Variant = params.get("object_image")
+	var raw: Dictionary = d.get("params") if d.get("params") is Dictionary else {}
+	var pic: Variant = raw.get("object_image")
+	var params := _clean_params(raw)
 	params.erase("object_image")
 	if pic is Dictionary and _is_picture_key(String((pic as Dictionary).get("url", ""))):
 		params["object_image"] = {"url": String(pic["url"])}
@@ -3366,6 +3485,30 @@ func _claim_streamer_slot(id: int, n: String) -> void:
 		index = int(_streamer_slots[oldest]["index"]) if oldest != "" else MAX_GUESTS
 		_streamer_slots.erase(oldest)
 	_streamer_slots[k] = {"index": index, "id": id, "away": 0.0}
+
+
+## Host: a new secret rejoin token for guest `id` (just let in), kept with their streamer slot
+## (so it outlives their peer id while they're away) and sent to them only. Called by _maybe_admit.
+func _give_rejoin_token(id: int) -> void:
+	for k: String in _streamer_slots:
+		if int(_streamer_slots[k]["id"]) == id:
+			var token := _random_token(REJOIN_TOKEN_LEN)
+			_streamer_slots[k]["token"] = token
+			_net_rejoin_token.rpc_id(id, token)
+			return
+
+
+## Host: does `token` (from a hello) match the one given to the away guest named `n`?
+func _rejoin_token_ok(n: String, token: String) -> bool:
+	var k := _streamer_key(n)
+	return token.length() == REJOIN_TOKEN_LEN and _streamer_slots.has(k) and String(_streamer_slots[k].get("token", "")) == token
+
+
+## Guest: the host's secret for getting back in without its popup after a dropped connection.
+@rpc("authority", "call_remote", "reliable")
+func _net_rejoin_token(token: String) -> void:
+	if _from_host():
+		_rejoin_token = token.left(64)
 
 
 ## Host: guest `id` left; their part of the audience (and their own looks, for "Viewers keep their
