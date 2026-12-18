@@ -4,8 +4,8 @@ extends RefCounted
 ## Used for the podium pictures (Presenters tab) and for pictures a host sends to guests.
 ## Only these formats, checked by their first bytes, and nothing over MAX_BYTES: the bytes may
 ## have come over the network.
-## Callers: Presenter (podium picture files), NetSession (pictures sent between host and guests)
-## and EmoteCache (too_big check on downloaded emotes).
+## Callers: Presenter (podium picture files), ForgeHallRoom (alcove art, small screen pictures),
+## NetSession (pictures sent between host and guests) and EmoteCache (too_big check on downloaded emotes).
 
 ## Largest file accepted, in bytes (3 MB). Presenter's error message quotes it in MB.
 const MAX_BYTES: int = 3 * 1024 * 1024
@@ -78,8 +78,31 @@ static func _be32(b: PackedByteArray, at: int) -> int:
 	return (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]
 
 
+## Decodes the bytes on a worker thread and calls done(texture or null) on the main thread once
+## it's finished, without the main thread ever waiting for it: the result is checked once a frame
+## (SceneTree.process_frame), like EmoteCache does for its GIFs, so a big animated GIF can't
+## freeze the window. done is skipped when its object was freed meanwhile (the worker task is
+## still collected). Callers: Presenter._load_badge (podium pictures), ForgeHallRoom (alcove art,
+## small screen pictures). `label` names the task in the profiler.
+static func decode_in_background(bytes: PackedByteArray, label: String, done: Callable) -> void:
+	var out: Array = [null]
+	var task := WorkerThreadPool.add_task(func() -> void: out[0] = texture_from_bytes(bytes), false, label)
+	_collect_when_done(task, out, done)
+
+
+## decode_in_background's check, once a frame until the task is finished.
+static func _collect_when_done(task: int, out: Array, done: Callable) -> void:
+	if not WorkerThreadPool.is_task_completed(task):
+		var tree := Engine.get_main_loop() as SceneTree
+		tree.process_frame.connect(func() -> void: _collect_when_done(task, out, done), CONNECT_ONE_SHOT)
+		return
+	WorkerThreadPool.wait_for_task_completion(task)     # (finished already: this only frees the task)
+	if done.is_valid():
+		done.call(out[0])
+
+
 ## A texture from the bytes, or null. GIF decoding runs here on the calling thread
-## (use WorkerThreadPool for big ones, see Presenter).
+## (use decode_in_background for anything the window waits on).
 static func texture_from_bytes(bytes: PackedByteArray) -> Texture2D:
 	if bytes.size() > MAX_BYTES:
 		return null

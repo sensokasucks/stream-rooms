@@ -6,6 +6,9 @@ extends RefCounted
 ## Handles GIF87a/89a, global/local colour tables, transparency, interlacing and the
 ## disposal methods (keep / clear to transparent / restore previous).
 ## Also used by PictureFile for GIF podium pictures. GIFs wider or taller than 2048 px are refused.
+## The bytes may come from another PC, so nothing in the file is trusted: a frame must start inside
+## the picture and have no more pixels than it (its own size could claim 65535 x 65535 and need
+## gigabytes), and every frame's own pixels count toward MAX_TOTAL_PIXELS as well as the full-size copy kept of it.
 
 ## Most frames kept; the rest of a longer GIF is dropped.
 const MAX_FRAMES: int = 200
@@ -100,13 +103,18 @@ static func decode(bytes: PackedByteArray) -> Dictionary:
 				pos += sz
 			if min_code < 2 or min_code > 11 or pal.is_empty() or fw <= 0 or fh <= 0:
 				continue
+			# a frame starting outside the picture, or with more pixels than the picture, is dropped
+			# (that keeps _lzw's buffer, fw x fh, no bigger than the picture); a frame that only
+			# overhangs an edge is kept and clipped by _draw, as browsers do
+			if fx >= w or fy >= h or fw * fh > w * h:
+				continue
 			# disposal 3 ("restore previous") needs the canvas as it was before this frame
 			var saved := canvas.duplicate() if disposal == 3 else PackedByteArray()
 			var idx := _lzw(data, min_code, fw * fh)
 			_draw(canvas, w, h, idx, pal, fx, fy, fw, fh, transparent, (fp & 0x40) != 0)
 			frames.append(Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, canvas))
 			delays.append(delay)
-			total += w * h
+			total += w * h + fw * fh       # (the kept full-size frame + this frame's own pixels)
 			if frames.size() >= MAX_FRAMES or total >= MAX_TOTAL_PIXELS:
 				break
 			# get the canvas ready for the next frame
