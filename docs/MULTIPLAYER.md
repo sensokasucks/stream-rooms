@@ -8,7 +8,7 @@ Share groups (October 2026): `together_share_room` / `_curtain` / `_presenters` 
 
 Privacy (October 2026): the session runs on `WebSocketMultiplayerPeer` (was ENet) so it can go through a Try Cloudflare quick tunnel: `together_bind` = "tunnel" runs `tools/cloudflared.exe tunnel --url http://127.0.0.1:<port> --logfile ...`, reads the `https://*.trycloudflare.com` address from the log, warms it up with one HTTPRequest (a fresh tunnel's first connection is slow; handshake and auth timeouts are 20 s), then offers it through "Copy address" (never on screen or in a status message; the guest's address box is `secret`). Guests type anything: `join_url()` makes `wss://` for trycloudflare names, `ws://host:port` otherwise. Round-trip time comes from a ping RPC now (ENet stats are gone). `together_live_relay` sets `forceTURN` in the VDO.Ninja SDK on every browser. `_tests/test_tunnel` hosts a real tunnel and joins through it (internet; not in the default set). A proxy for guests isn't possible: Redot's WebSocket client has no proxy support (godot-proposals #10781).
 
-Status: Phase 4 built (October 2026): one audience. The host's `AudienceManager` seats everyone (`add_chat`; guests forward their chat in batches with `_net_guest_chat_batch`, tagged with a streamer index), and can split sections per streamer (`set_streamer_areas`: quadrants, then crowd levels in runs). Guests run `AudienceManager` as a mirror (`set_mirror`): they seat nobody and apply the host's roster per room (`mirror_roster` / `_seat` / `_leave` / `_speak` / `_update`), so slot numbers match on every PC. Only https pictures (emotes, avatars) are accepted from the network. `_tests/test_shared_audience` checks matching seats before and after a room change.
+Status: Phase 4 built (October 2026): one audience. The host's `AudienceManager` seats everyone (`add_chat`; guests forward their chat in batches with `_net_guest_chat_batch`, tagged with a streamer index), and can split sections per streamer (`set_streamer_areas`: quadrants, then crowd levels in runs). Guests run `AudienceManager` as a mirror (`set_mirror`): they seat nobody and apply the host's roster per room (`mirror_roster` / `_seat` / `_leave` / `_speak` / `_update`), so slot numbers match on every PC. Only https pictures (emotes, avatars) on the big chat sites (`core/net_links.gd` `NetLinks.picture_ok`) are accepted from the network, and `EmoteCache` follows their redirects only to those sites, so a guest can't learn anyone's address through a picture link. A guest's reactions are rate-limited per guest (`_reaction_rate_ok`) and their params size-capped (`_clean_params`). `_tests/test_shared_audience` checks matching seats before and after a room change.
 
 Phase 3 built (October 2026): the host's sender page publishes its shared tab with the VDO.Ninja SDK (bundled as `web/vdoninja-sdk.min.js`, served by CaptureServer), under a random stream name and key per session (`NetSession` "Live feed"); a guest's sender page views it ("Watch the host's live feed") and feeds it into the normal capture path, so no new video code in the game. `_tests/test_live_feed` runs it end to end with headless Chrome (`?testshare` / `?autowatch` on the sender page); it needs the internet, so it's not in the default set. Camera markers near your own camera now hide.
 
@@ -102,7 +102,9 @@ ended up only half in step. What `autoload/net_session.gd` ("Staying in sync") d
   freed number sit anywhere.
 - **Auto-reconnect.** On an unexpected disconnect an admitted guest closes with `keep_audience`
   (mirror and looks stay on screen), holds its chat (`_chat_held`), and retries `join(true)` on
-  `RECONNECT_DELAYS`. Both popups are skipped for the same host / same name. `remove_peer` sends
+  `RECONNECT_DELAYS`. The guest's popup is skipped for the same host name; the host's only with the
+  secret rejoin token it gave that guest at admission (`_give_rejoin_token` -> `_net_rejoin_token`,
+  sent back in the hello as `"rejoin"`, checked by `_rejoin_token_ok`; protocol 7), never by name alone. `remove_peer` sends
   `_net_removed` first so a removed guest doesn't reconnect, and drops their slot.
 - Test: `_tests/test_costream_resync` (drop, self-repair, rejoin, Remove).
 
@@ -128,7 +130,8 @@ ended up only half in step. What `autoload/net_session.gd` ("Staying in sync") d
 - **Hide my address** (`together_hide_address`, on by default): `bind_mode()` is "tunnel" and
   `relay_on()` is true unless Listen on is "local". The relay flag now goes to the sender page
   for the avatars too, not only while the big screen is shared. Guests learn it from the live info
-  (`"hide"`).
+  (`"hide"`). While it's on, a synced video link must be on `NetLinks.VIDEO_HOSTS` (host:
+  `_host_video_request` / `_net_request`; guest: `_guest_load_video`), else it plays on the host only.
 - Tests: `test_costream_resync` (remote, claimed podium, reserved seat), `test_net_pictures`
   (animated GIF), `test_reserved_seats` (one PC).
 

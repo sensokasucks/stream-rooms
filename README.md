@@ -950,8 +950,9 @@ Then:
 - **Dropped connections.** If a guest's connection drops, their copy tries to get back in by
   itself (8 tries over about a minute and a half). Meanwhile it keeps showing the shared audience
   as it was, and its own chat from that time is kept (up to 100 lines) and seated once it's back.
-  The host's PC lets them straight back in without the popup when they return under the same
-  name within 10 minutes, and keeps their part of the audience (**Each streamer's viewers sit
+  The host's PC lets them straight back in without the popup when they return within 10 minutes
+  (their copy proves it's them with a secret the host gave it when it was let in; somebody else
+  typing the same name still gets the popup), and keeps their part of the audience (**Each streamer's viewers sit
   together**) and their looks for them in that time. If the tries run out, the guest goes back to
   its own audience and the status says to click **Join** again. **Leave** stops the tries.
 - **Remove** is final: a removed guest doesn't reconnect by itself, and their part of the audience
@@ -1036,6 +1037,10 @@ everyone watches it in sync:
 A video **file** on the host's PC can't reach the guests, so only the host sees it (it says
 so in a message). A co-host's **Play** sends the link to the host, who starts it for everyone.
 
+While **Hide my address** is on, only **YouTube, Twitch, Kick or Vimeo** links are shared: every
+PC downloads the video itself, so a link to somebody's own server would show that server
+everyone's address. Any other link plays only on the host's PC (it says so in a message).
+
 ### The host's live tab
 
 When the host shares a browser tab or window in their **sender page** (Source tab > **Open sender
@@ -1098,6 +1103,12 @@ Co-streaming without anyone learning where you live:
 - Your own Stream Core stays on your PC; nothing from it is shared except chat lines and audience
   looks.
 - A guest who wants to hide from Cloudflare too can use a VPN.
+- Chat pictures and emotes that arrive from another PC are only downloaded from the big chat
+  sites (Twitch, Kick, YouTube, 7TV, BetterTTV, FrankerFaceZ), so nobody can learn your address
+  by sending a picture from their own server. A picture from anywhere else shows as the chatter's
+  silhouette, an emote as its name. A video link while hiding: see **Watching a video together**.
+- A guest's reactions are limited to a few a second (more are dropped), so a broken or modified
+  copy can't flood everyone's room with effects.
 
 ### Avatars: everyone's picture on podiums and the big screen
 

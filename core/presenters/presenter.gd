@@ -320,17 +320,15 @@ func _load_badge(path: String) -> void:
 		@warning_ignore("integer_division")
 		EventBus.status_message.emit("Presenter %d: couldn't read that picture (png, jpg, webp or gif, up to %d MB)." % [number, PictureFile.MAX_BYTES / (1024 * 1024)], true)
 		return
-	var out: Array = [null]
-	var task := WorkerThreadPool.add_task(func() -> void: out[0] = PictureFile.texture_from_bytes(bytes), false, "podium picture")
-	_finish_badge.call_deferred(task, path, out)
+	# (the window doesn't wait for it: PictureFile checks once a frame and then calls _finish_badge)
+	PictureFile.decode_in_background(bytes, "podium picture", _finish_badge.bind(path))
 
 
-## Main thread, after the decode: show the picture unless the path changed meanwhile.
-func _finish_badge(task: int, path: String, out: Array) -> void:
-	WorkerThreadPool.wait_for_task_completion(task)
+## Main thread, once the decode finished (PictureFile.decode_in_background): show the picture
+## unless the path changed meanwhile.
+func _finish_badge(tex: Texture2D, path: String) -> void:
 	if not is_inside_tree() or path != _badge_path:
 		return
-	var tex: Texture2D = out[0]
 	if tex == null:
 		EventBus.status_message.emit("Presenter %d: that picture couldn't be decoded." % number, true)
 		return

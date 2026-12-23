@@ -10,6 +10,9 @@ extends Node
 ##   set_fallback(url, still): if url can't be shown (e.g. animated WebP), load still in its place.
 ##   put_bytes(url, body) / get_bytes(url): pictures that came over the network (Together: a
 ##   reaction picture from another PC, "net:<md5>" addresses, see NET_PREFIX) instead of a download.
+## Redirects: a picture on one of NetLinks.PICTURE_HOSTS (the only ones a co-stream accepts from
+## another PC) follows a redirect only to those sites again (_follow), so a co-stream picture can
+## never send this PC to somebody's own server.
 ## Busy chat: the round profile pictures are made on worker threads from the picture's bytes (no
 ## read-back from the graphics card, no per-pixel work on the main thread), a few finished ones
 ## per frame; and both caches have a size budget (MAX_CACHE_BYTES): the pictures used longest ago
@@ -25,6 +28,8 @@ const MAX_CACHE_BYTES: int = 256 * 1024 * 1024
 const TRIM_TO: float = 0.8
 ## Round profile pictures turned into textures per frame (each one is an upload to the graphics card).
 const CIRCLES_PER_FRAME: int = 6
+## Redirects followed for one picture on a NetLinks.PICTURE_HOSTS site (each must stay on those sites).
+const MAX_HOPS: int = 3
 ## Forget failed addresses after this many (they'd be retried, which is fine).
 const MAX_FAILED: int = 5000
 ## Start of the address of a picture sent by another PC in a Together session ("net:" + the MD5 of
@@ -40,6 +45,7 @@ var _circles: Dictionary = {}      # url -> round Texture2D (profile pictures)
 var _decoding: Dictionary = {}     # url -> {id, out: Array, body, save} while a GIF decodes on a worker thread
 var _fallback: Dictionary = {}     # url -> still picture to load instead when url can't be shown
 var _fetch: Dictionary = {}        # url -> the address downloaded for it (its fallback, after url failed)
+var _moved: Dictionary = {}        # url -> [address, hops]: where a picture on a NetLinks site said it moved to
 var _circle_jobs: Dictionary = {}  # url -> {id, out: Array} while a round picture is made on a worker thread
 var _circle_from_texture: Dictionary = {}  # url -> true: its disk copy didn't decode, so read the texture back
 var _sizes: Dictionary = {}        # cache key (url, or CIRCLE + url) -> estimated bytes
@@ -228,25 +234,58 @@ func get_bytes(url: String) -> PackedByteArray:
 func _pump() -> void:
 	while _active.size() < MAX_PARALLEL and not _queue.is_empty():
 		var url: String = _queue.pop_front()
+		var target := String(_moved[url][0]) if _moved.has(url) else String(_fetch.get(url, url))
 		var req := HTTPRequest.new()
 		req.timeout = 15.0
 		req.body_size_limit = MAX_BYTES
+		# Pictures on the big chat sites (NetLinks.PICTURE_HOSTS) are the only ones a co-stream lets
+		# arrive from another PC. Their redirects are followed by _on_done, and only to those sites,
+		# so a redirect can't send this PC (and its address) to somebody's own server.
+		if NetLinks.picture_ok(target):
+			req.max_redirects = 0
 		add_child(req)
 		_active[url] = req
 		req.request_completed.connect(_on_done.bind(url, req))
-		if req.request(String(_fetch.get(url, url))) != OK:
+		if req.request(target) != OK:
 			_finish(url, req, PackedByteArray())
 
 
-func _on_done(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray, url: String, req: HTTPRequest) -> void:
+func _on_done(result: int, code: int, headers: PackedStringArray, body: PackedByteArray, url: String, req: HTTPRequest) -> void:
+	# (with max_redirects 0 the engine stops at a redirect with RESULT_REDIRECT_LIMIT_REACHED)
+	var stopped := result == HTTPRequest.RESULT_SUCCESS or result == HTTPRequest.RESULT_REDIRECT_LIMIT_REACHED
+	if stopped and code in [301, 302, 303, 307, 308] and _follow(url, req, headers):
+		return
 	if result != HTTPRequest.RESULT_SUCCESS or code != 200:
 		body = PackedByteArray()
 	_finish(url, req, body)
 
 
+## A picture on a NetLinks site moved (an HTTP redirect, which _pump switched off for these):
+## downloads it again from the new address if that is on the same sites too, up to MAX_HOPS times.
+## False (the download counts as failed) for anywhere else.
+func _follow(url: String, req: HTTPRequest, headers: PackedStringArray) -> bool:
+	var hops := int(_moved[url][1]) if _moved.has(url) else 0
+	var from := String(_moved[url][0]) if _moved.has(url) else String(_fetch.get(url, url))
+	var to := ""
+	for h in headers:
+		if h.to_lower().begins_with("location:"):
+			to = h.substr(9).strip_edges()
+	if to.begins_with("/") and not to.begins_with("//"):
+		to = "https://" + NetLinks.host_of(from) + to       # (a path on the same site)
+	if hops >= MAX_HOPS or not NetLinks.picture_ok(to):
+		return false
+	_moved[url] = [to, hops + 1]
+	_active.erase(url)
+	req.queue_free()
+	_queue.push_front(url)
+	_pump()
+	return true
+
+
 ## A download ended (body empty on failure): decode, cache in memory and on disk, or try the fallback.
 func _finish(url: String, req: HTTPRequest, body: PackedByteArray) -> void:
 	_active.erase(url)
+	_moved.erase(url)
 	req.queue_free()
 	if GifDecoder.is_gif(body):
 		_decode_gif(url, body, true)
